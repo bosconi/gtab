@@ -3,3 +3,4 @@ CLAUDE.md
 .claude/
 target/
 .release/
+__pycache__/
