@@ -427,15 +427,46 @@ def focus_pane(term_id):
 end tell''').stdout.strip()
 
 
+CAPTURE_SENTINEL = "__gtab_capture_pending__"
+
+
 def capture_via_key(keycode):
+    # Seed the clipboard with a sentinel. write_screen_file:copy overwrites it
+    # with the temp-file path; if the keybind does NOT fire (e.g. a modal
+    # close-confirm sheet is over the surface, swallowing the keystroke), the
+    # clipboard is unchanged -> report a failed read instead of silently reusing
+    # the PREVIOUS pane's path (which produced identical stale captures).
+    subprocess.run(["pbcopy"], input=CAPTURE_SENTINEL, text=True)
     osa(f'tell application "System Events" to key code {keycode} '
         f'using {{command down, control down, shift down}}')
     time.sleep(WRITE_DELAY)
     path = sh(["pbpaste"]).stdout.strip()
-    if path and os.path.isfile(path):
+    if not path or path == CAPTURE_SENTINEL:
+        return None
+    if os.path.isfile(path):
         with open(path, errors="replace") as fh:
             return fh.read()
     return None
+
+
+def dismiss_close_sheets():
+    """Click Close on any pending Ghostty close-confirm sheets. Leftover popups
+    sit modal over their surface and block screen captures, so clear them first."""
+    osa('''tell application "System Events" to tell process "Ghostty"
+  repeat 12 times
+    set did to false
+    repeat with w in windows
+      try
+        repeat with s in (sheets of w)
+          click (button "Close" of s)
+          set did to true
+        end repeat
+      end try
+    end repeat
+    if not did then exit repeat
+    delay 0.2
+  end repeat
+end tell''')
 
 
 def inject_history(term_id, dest):
@@ -468,6 +499,37 @@ RESUME_RE = re.compile(r"--resume\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 
 def send_ctrl_c():
     osa('tell application "System Events" to key code 8 using {control down}')
+
+
+def close_pane(term_id):
+    safe = term_id.replace('"', '')
+    out = osa(f'''tell application "Ghostty"
+  repeat with w in windows
+    repeat with t in tabs of w
+      repeat with term in terminals of t
+        if (id of term) is "{safe}" then
+          close term
+          return "ok"
+        end if
+      end repeat
+    end repeat
+  end repeat
+  return "notfound"
+end tell''').stdout.strip()
+    # Ghostty's confirm-close-surface (default on) pops a Cancel/Close sheet for
+    # any surface with a running process (a shell counts). Confirm it so the
+    # close actually completes.
+    time.sleep(0.3)
+    osa('''tell application "System Events" to tell process "Ghostty"
+  repeat with w in windows
+    try
+      repeat with s in (sheets of w)
+        click (button "Close" of s)
+      end repeat
+    end try
+  end repeat
+end tell''')
+    return out
 
 
 def claude_capture(term_id):
@@ -508,10 +570,16 @@ def main():
     ap.add_argument("--claude-capture", action="store_true",
                     help="DESTRUCTIVE (default off): ^C-exit each idle claude pane and "
                          "record its resume session id; re-verifies idle live first")
+    ap.add_argument("--close-pane", action="store_true",
+                    help="DESTRUCTIVE (default off): after capturing a pane, close it if it "
+                         "is idle — a bare-prompt shell, or an idle claude pane (which is "
+                         "first ^C-exited to capture its resume id). Never closes a "
+                         "working/driver pane, a running program (other), or a busy shell.")
     args = ap.parse_args()
     do_history = not (args.no_history or args.read_only)
     do_scroll = not args.no_scrollback
     do_claude_capture = args.claude_capture and not args.read_only
+    do_close = args.close_pane and not args.read_only
 
     now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     store = os.path.join(BASE, "data")
@@ -531,7 +599,9 @@ def main():
         sys.exit(1)
     print(f"store {store}  (accumulating; {len(by_key)} panes already known)")
     print(f"history: {'ON' if do_history else 'off'}  scrollback: {'ON' if do_scroll else 'off'}  "
-          f"claude-capture: {'ON (DESTRUCTIVE)' if do_claude_capture else 'off'}")
+          f"claude-capture: {'ON (DESTRUCTIVE)' if do_claude_capture else 'off'}  "
+          f"close-pane: {'ON (DESTRUCTIVE)' if do_close else 'off'}")
+    dismiss_close_sheets()   # clear leftover close-confirm popups that block captures
     pside = process_side(gpid)
     claude_pool = {r["cwd"] for r in pside.values() if r["app"] == "claude" and r["cwd"]}
     base_index = {}
@@ -603,20 +673,51 @@ def main():
                 hist_status = "skipped-not-at-prompt"
 
         # claude-capture (DESTRUCTIVE) -- ^C-exit idle claude panes, record resume id
-        cc_status = "n/a"
-        if do_claude_capture and cls == "claude-idle":
-            rid, cc_status = claude_capture(r["term_id"])
-            if rid:
-                sid, bind = rid, "claude-capture"
-                cwd = cwd_for_session(rid) or cwd   # set cwd so infer won't re-touch
-
+        # Pass 1 is capture-only: no closing / ^C / sheet-clicking here, so screen
+        # reads stay clean (interleaving destructive actions thrashes focus and
+        # corrupts the next pane's capture). Destructive actions run in pass 2.
         panes.append({"key": key, "window": wn, "win_id": r["win_id"],
                       "tab": r["tab"], "pane": r["pane"], "term_id": r["term_id"],
                       "class": cls, "signals": sig, "cwd": cwd, "session_id": sid,
                       "bind": bind, "scrollback_file": scroll_rel,
                       "history_file": history_rel, "history_status": hist_status,
-                      "claude_capture": cc_status, "focus": focus})
-        print(f"  {key:22s} {cls:24s} hist={hist_status:18s} cc={cc_status:14s} {cwd or sid or ''}")
+                      "claude_capture": "n/a", "close_status": "n/a",
+                      "focus": focus})
+        print(f"  [capture] {key:22s} {cls:24s} hist={hist_status:18s} {cwd or sid or ''}")
+
+    # ---- Pass 2: destructive actions on a clean snapshot (re-verify each) ----
+    if do_claude_capture or do_close:
+        for rec in panes:
+            cls, tid = rec["class"], rec["term_id"]
+            if cls == "claude-idle":
+                rid, cc = claude_capture(tid)          # re-verifies idle live, then ^C
+                rec["claude_capture"] = cc
+                if rid:
+                    rec["session_id"], rec["bind"] = rid, "claude-capture"
+                    rec["cwd"] = cwd_for_session(rid) or rec["cwd"]
+                if do_close:
+                    if cc.startswith("exited"):
+                        rec["close_status"] = "closed" if close_pane(tid) == "ok" else "close-failed"
+                        time.sleep(0.3)
+                    else:
+                        rec["close_status"] = f"kept-{cc}"
+            elif do_close and cls == "shell":
+                if focus_pane(tid) == "ok":            # re-read before closing
+                    time.sleep(FOCUS_DELAY)
+                    scr = capture_via_key(KC_J)
+                    c2, _ = classify(scr)
+                    if c2 == "shell" and at_bare_prompt(scr):
+                        rec["close_status"] = "closed" if close_pane(tid) == "ok" else "close-failed"
+                        time.sleep(0.3)
+                    else:
+                        rec["close_status"] = f"kept-{c2}"
+                else:
+                    rec["close_status"] = "kept-gone"
+            elif do_close:
+                rec["close_status"] = f"kept-{cls}"
+            if rec["claude_capture"] != "n/a" or rec["close_status"] != "n/a":
+                print(f"  [act] {rec['key']:22s} cc={rec['claude_capture']:14s} "
+                      f"close={rec['close_status']}")
 
     subprocess.run(["pbcopy"], input=orig_clip, text=True)
     if orig_front:
@@ -681,12 +782,14 @@ def summarize(panes, seen_count):
         c[p["class"]] = c.get(p["class"], 0) + 1
     print("Classes: " + ", ".join(f"{k}={v}" for k, v in sorted(c.items())))
     cc = sum(1 for p in panes if p.get("claude_capture") == "exited")
+    closed = sum(1 for p in panes if p.get("close_status") == "closed" and p.get("seen_this_run"))
     print(f"store: {len(panes)} panes ({seen_count} seen this run, "
           f"{len(panes) - seen_count} stale); "
           f"cwd resolved: {sum(1 for p in panes if p.get('cwd'))}; "
           f"histories captured this run: "
           f"{sum(1 for p in panes if p.get('history_status') == 'captured' and p.get('seen_this_run'))}"
-          + (f"; claude sessions exited: {cc}" if cc else ""))
+          + (f"; claude sessions exited: {cc}" if cc else "")
+          + (f"; panes closed: {closed}" if closed else ""))
 
 
 def _loc(p, home):
@@ -734,12 +837,13 @@ def write_reports(doc, store):
     for wn in sorted(by_win):
         L.append(f"## window-{wn}  (`{by_win[wn][0]['win_id']}`)")
         L.append("")
-        L.append("| Pane | Class | cwd / session | bind | history | last seen |")
-        L.append("|------|-------|---------------|------|---------|-----------|")
+        L.append("| Pane | Class | cwd / session | bind | history | close | last seen |")
+        L.append("|------|-------|---------------|------|---------|-------|-----------|")
         for p in by_win[wn]:
             ls = p.get("last_seen", "?") + ("" if p.get("seen_this_run", True) else " (stale)")
             L.append(f"| `{p['key']}` | {p['class']} | {_loc(p, home)} "
-                     f"| {p['bind'] or '—'} | {p.get('history_status', '—')} | {ls} |")
+                     f"| {p['bind'] or '—'} | {p.get('history_status', '—')} "
+                     f"| {p.get('close_status', '—')} | {ls} |")
         L.append("")
     L.append("## Resume commands")
     L.append("")

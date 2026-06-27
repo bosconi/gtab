@@ -69,3 +69,25 @@ Explicitly out of scope:
 Scrollback capture can be a flag on the read-only tool. Shell-history capture
 belongs in the gated Phase-2 pass (the same pass that does the `^C` exit), since
 both are destructive/injecting and share the strict idle-`shell` gate.
+
+## Status: implemented (destructive pass)
+
+Both destructive steps now exist as a separate **pass 2** (pass 1 is capture-only,
+so screen reads stay clean):
+
+- `--claude-capture` — `^C`-exit each idle claude pane, scrape its `--resume` id
+  (re-verifies idle live first; the working driver is never a target).
+- `--close-pane` — close idle panes once their state is captured: a bare-prompt
+  shell, or an idle claude pane (which is `^C`-exited first to get its resume id).
+  Never closes a working/driver pane, a running program (`other`), or a busy shell.
+
+Two capture-reliability lessons baked into the code:
+
+- **Ghostty `confirm-close-surface` (default on)** pops a `Cancel`/`Close` sheet
+  for any surface with a running process (a shell counts). `close_pane` clicks
+  `Close` to confirm; `dismiss_close_sheets()` clears leftover popups at startup.
+- **A modal sheet over a surface swallows the `write_screen_file` keystroke**, so
+  the capture never fires and `pbpaste` returns the *previous* pane's path —
+  producing identical stale captures. `capture_via_key` seeds the clipboard with
+  a sentinel and treats "unchanged" as a failed read (→ `unknown` → the merge
+  glitch-guard keeps the good prior record; nothing gets closed on a bad read).
